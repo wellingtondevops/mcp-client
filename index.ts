@@ -1,14 +1,19 @@
-// Anthropic SDK
-import { Anthropic } from "@anthropic-ai/sdk";
+// Google Generative AI SDK
 import {
-  MessageParam,
-  Tool,
-} from "@anthropic-ai/sdk/resources/messages/messages.mjs";
+  GoogleGenerativeAI,
+  HarmBlockThreshold,
+  HarmCategory,
+  Part,
+  Content,
+  FunctionCall,
+  FunctionResponse,
+} from "@google/generative-ai";
 
 // MCP Client
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Tool as MCPTool } from "@modelcontextprotocol/sdk/types.js"; // Renomeado para evitar conflito
 
 // Express
 import express from "express";
@@ -18,25 +23,43 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
-if (!ANTHROPIC_API_KEY) {
-  throw new Error("ANTHROPIC_API_KEY is not set");
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY as string;
+if (!GEMINI_API_KEY) {
+  throw new Error("GEMINI_API_KEY is not set");
 }
 
+// Interface para agregar ferramentas do MCP com o cliente de origem
 interface AggregatedTool {
-  tool: Tool;
+  tool: MCPTool; // Ferramenta do MCP SDK
   sourceClient: Client;
 }
 
+// Função auxiliar para limpar o esquema para o Gemini
+function sanitizeSchemaForGemini(schema: any): any {
+  if (!schema || typeof schema !== 'object') {
+    return schema;
+  }
+  const newSchema = { ...schema };
+  
+  delete newSchema.$schema;
+  delete newSchema.additionalProperties;
+  
+  if (newSchema.properties) {
+    for (const key in newSchema.properties) {
+      newSchema.properties[key] = sanitizeSchemaForGemini(newSchema.properties[key]);
+    }
+  }
+  return newSchema;
+}
+
+
 class MCPClient {
-  private llm: Anthropic;
+  private llm: GoogleGenerativeAI;
   private individualMcpClients: Array<{ client: Client, target: string }> = [];
   public tools: AggregatedTool[] = [];
 
   constructor() {
-    this.llm = new Anthropic({
-      apiKey: ANTHROPIC_API_KEY,
-    });
+    this.llm = new GoogleGenerativeAI(GEMINI_API_KEY);
   }
 
   async addServer(serverTarget: string) {
@@ -76,18 +99,16 @@ class MCPClient {
       await currentClient.connect(transport);
 
       this.individualMcpClients.push({ client: currentClient, target: serverTarget });
-      console.log(`Conectado ao servidor MCP: ${serverTarget}`);
+      console.log(`\n\u{1F50C} Conectado ao servidor MCP: ${serverTarget}`);
 
-      // Re-aggregate all tools
       await this.updateAggregatedTools();
 
       console.log(
-        "Ferramentas agregadas de todos os servidores:",
-        this.tools.map(({ tool }) => tool.name)
+        `\u{1F527} Ferramentas agregadas (${this.tools.length}): ${this.tools.map(({ tool }) => tool.name).join(', ')}`
       );
 
     } catch (e) {
-      console.log(`Falha ao conectar ao servidor MCP ${serverTarget}: `, e);
+      console.log(`\u{274C} Falha ao conectar ao servidor MCP ${serverTarget}: `, e);
       throw e;
     }
   }
@@ -101,7 +122,7 @@ class MCPClient {
           tool: {
             name: tool.name,
             description: tool.description,
-            input_schema: tool.inputSchema,
+            inputSchema: tool.inputSchema,
           },
           sourceClient: client,
         });
@@ -110,62 +131,116 @@ class MCPClient {
   }
 
   async processQuery(query: string) {
-    const messages: MessageParam[] = [
-      {
-        role: "user",
-        content: query,
-      },
-    ];
-
-    const anthropicTools = this.tools.map(aggTool => aggTool.tool);
-
-    const response = await this.llm.messages.create({
-      model: "claude-3-5-sonnet-20241022",
-      max_tokens: 1000,
-      messages,
-      tools: anthropicTools, // Passa as ferramentas agregadas para o LLM
+    console.log(`\n======================================================`);
+    console.log(`\u{1F4AC} USER QUERY: "${query}"`);
+    console.log(`======================================================`);
+    
+    const model = this.llm.getGenerativeModel({
+      model: "gemini-2.5-flash",
+      safetySettings: [
+        { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+        { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
+        { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
+        { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+      ],
     });
 
-    const finalText = [];
-    const toolResults = [];
+    const chat = model.startChat({
+      history: [],
+      tools: [{
+        functionDeclarations: this.tools.map(aggregatedTool => ({
+          name: aggregatedTool.tool.name,
+          description: aggregatedTool.tool.description || '',
+          parameters: sanitizeSchemaForGemini(aggregatedTool.tool.inputSchema) as any,
+        })),
+      }],
+    });
 
-    for (const content of response.content) {
-      if (content.type === "text") {
-        finalText.push(content.text);
-      } else if (content.type === "tool_use") {
-        const toolName = content.name;
-        const toolArgs = content.input as { [x: string]: unknown } | undefined;
+    let result = await chat.sendMessage(query);
+    const finalText: string[] = [];
+    
+    let currentFunctionCalls = result.response.functionCalls();
+    let iteration = 1;
 
-        // Encontra o cliente de origem para esta ferramenta
+    // Loop de execução de ferramentas
+    while (currentFunctionCalls && currentFunctionCalls.length > 0) {
+      console.log(`\n--- TOOL EXECUTION CYCLE #${iteration} ---`);
+      
+      const functionCalls = currentFunctionCalls;
+      const functionResponses: Part[] = [];
+
+      for (const call of functionCalls) {
+        const toolName = call.name;
+        const toolArgs = call.args as { [x: string]: unknown } | undefined;
+
+        console.log(`\u{1F5E3} Gemini calls: ${toolName}(${JSON.stringify(toolArgs)})`);
+
         const aggregatedTool = this.tools.find(t => t.tool.name === toolName);
         if (!aggregatedTool) {
-          throw new Error(`Ferramenta ${toolName} não encontrada em nenhum servidor conectado.`);
+          throw new Error(`Ferramenta ${toolName} não encontrada.`);
         }
 
-        const result = await aggregatedTool.sourceClient.callTool({ // Chama a ferramenta no cliente de origem
-          name: toolName,
-          arguments: toolArgs,
-        });
-        toolResults.push(result);
-        finalText.push(
-          `[Chamando ferramenta ${toolName} com argumentos ${JSON.stringify(toolArgs)}]`
-        );
+        try {
+            const toolResponse = await aggregatedTool.sourceClient.callTool({
+                name: toolName,
+                arguments: toolArgs,
+            });
 
-        messages.push({
-          role: "user",
-          content: result.content as string,
-        });
+            let functionResponsePayload: Record<string, unknown>;
 
-        const newResponse = await this.llm.messages.create({
-          model: "claude-3-5-sonnet-20241022",
-          max_tokens: 1000,
-          messages,
-        });
+            if (typeof toolResponse.content === 'object' && toolResponse.content !== null) {
+                if (Array.isArray(toolResponse.content)) {
+                    functionResponsePayload = { results: toolResponse.content };
+                } else {
+                    functionResponsePayload = toolResponse.content as Record<string, unknown>;
+                }
+            } else {
+                functionResponsePayload = { result: toolResponse.content }; 
+            }
+            
+            console.log(`\u{2328} Tool response: ${JSON.stringify(functionResponsePayload)}`);
 
-        finalText.push(
-          newResponse.content[0].type === "text" ? newResponse.content[0].text : ""
-        );
+            const responsePart: Part = {
+                functionResponse: {
+                    name: toolName,
+                    response: functionResponsePayload,
+                },
+            };
+            functionResponses.push(responsePart);
+
+        } catch (e) {
+            console.error(`\u{274C} Tool error: ${toolName} failed:`, e);
+            const errorPayload: Record<string, unknown> = { error: `Execution failed for tool ${toolName}`, details: (e as Error).message };
+            
+            const errorPart: Part = {
+                functionResponse: {
+                    name: toolName,
+                    response: errorPayload,
+                },
+            };
+            functionResponses.push(errorPart);
+        }
       }
+      
+      console.log(`--- Sending ${functionResponses.length} responses back to Gemini ---`);
+
+      result = await chat.sendMessage(functionResponses);
+      currentFunctionCalls = result.response.functionCalls(); 
+      iteration++;
+    }
+
+    // 3. Processa e loga a resposta final do Gemini
+    const parts = result.response.candidates?.[0]?.content?.parts;
+    
+    if (parts) {
+      console.log(`\n\u{1F4BB} GEMINI FINAL RESPONSE:`);
+      for (const part of parts) {
+        if (part.text) {
+          console.log(part.text);
+          finalText.push(part.text);
+        }
+      }
+      console.log(`======================================================`);
     }
 
     return finalText.join("\n");
@@ -214,30 +289,38 @@ async function main() {
           return;
         }
 
+        // Loga a requisição recebida
+        console.log(`\n\u{1F4E5} Requisição POST recebida em /chat:`);
+        console.log(`\u{1F50D} Query: ${query}`);
+
         const response = await mcpClient.processQuery(query);
+        
+        // Loga a resposta enviada de volta ao cliente HTTP
+        console.log(`\u{1F4E4} Enviando resposta HTTP de volta.`);
+        
         res.json({ response });
       } catch (error) {
-        console.error('Erro ao processar a query:', error);
+        console.error('\n\u{274C} ERRO GERAL ao processar a query:', error);
         res.status(500).json({ error: 'Falha ao processar a query' });
       }
     };
     app.post('/chat', chatHandler);
 
     app.listen(port, () => {
-      console.log(`Servidor rodando na porta ${port}`);
-      console.log(`Verificação de saúde: http://localhost:${port}/health`);
-      console.log(`Endpoint de chat: http://localhost:${port}/chat`);
+      console.log(`\n\u{1F3C1} Servidor rodando na porta ${port}`);
+      console.log(`\u{1F4D8} Verificação de saúde: http://localhost:${port}/health`);
+      console.log(`\u{1F4AC} Endpoint de chat: http://localhost:${port}/chat`);
     });
 
     // Handle graceful shutdown
     process.on('SIGTERM', async () => {
-      console.log('SIGTERM recebido. Desligando graciosamente...');
+      console.log('\nSIGTERM recebido. Desligando graciosamente...');
       await mcpClient.cleanup();
       process.exit(0);
     });
 
   } catch (error) {
-    console.error('Falha ao iniciar o servidor:', error);
+    console.error('\n\u{1F4A5} Falha ao iniciar o servidor:', error);
     process.exit(1);
   }
 }
